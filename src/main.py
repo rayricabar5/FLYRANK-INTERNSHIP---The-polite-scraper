@@ -2,11 +2,13 @@ import requests
 import time
 import json
 import hashlib
+import re
 
 from pathlib import Path
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 from datetime import datetime, timezone
+from pydantic import BaseModel, field_validator
 
 # Target Website
 START_URL = "https://books.toscrape.com/"
@@ -14,6 +16,7 @@ START_URL = "https://books.toscrape.com/"
 #main cache directory
 CACHE_DIR = Path(__file__).parent.parent/"cache"
 DETAIL_CACHE_DIR = CACHE_DIR / "detail-pages"
+OUTPUT_DIR = Path(__file__).parent.parent/"output"
 
 #output directory
 DATA_DIR = Path(__file__).parent.parent/"data"
@@ -25,6 +28,25 @@ HEADERS = {
 REQUEST_DELAY = 0.5
 
 last_request_time = None
+
+class Book(BaseModel):
+    title: str
+    product_url: str
+    price_text: str
+    price_gbp: float
+    availability_text: str
+    rating_text: str
+    description: str | None = None
+    source_page: str
+    fetched_at: str
+
+    @field_validator("product_url", "source_page")
+    @classmethod
+    def validate_url(cls, value):
+        if not value.startswith("https://"):
+            raise ValueError("URL must start with https://")
+        return value
+
 
 #USED TO FETCH CATALOGUE PAGES
 def fetch_catalogue(page_url, page_number):
@@ -332,6 +354,73 @@ def extract_book_details(book):
 
     return record
 
+def clean_and_validate(raw_records):
+    valid_records = []
+    invalid_records = []
+    seen_urls = set()
+
+    for raw_record in raw_records:
+        try:
+            price = raw_record["price_text"]
+
+            cleaned_price = (
+                price
+                .replace("Â£", "")
+                .replace("£", "")
+                .replace(",", "")
+                .strip()
+            )
+
+            price_gbp = float(cleaned_price)
+
+            normalized_record = {
+                **raw_record,
+                "price_gbp": price_gbp
+            }
+
+            book = Book.model_validate(normalized_record)
+
+            if book.product_url in seen_urls:
+                continue
+
+            seen_urls.add(book.product_url)
+
+            valid_records.append(book.model_dump())
+
+        except Exception as error:
+            invalid_records.append({
+                "record": raw_record,
+                "reason": str(error)
+            })
+
+    return valid_records, invalid_records
+
+def save_clean_records(raw_records):
+    valid_records, invalid_records = clean_and_validate(raw_records)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    books_path = OUTPUT_DIR / "books.json"
+    errors_path = OUTPUT_DIR / "errors.json"
+
+    books_path.write_text(
+        json.dumps(valid_records, indent=4, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+    errors_path.write_text(
+        json.dumps(invalid_records, indent=4, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+    print("\n--- VALIDATION SUMMARY ---")
+    print(f"valid_records={len(valid_records)}")
+    print(f"invalid_records={len(invalid_records)}")
+    print(f"unique_urls={len({book['product_url'] for book in valid_records})}")
+    print(f"books_saved={books_path}")
+    print(f"errors_saved={errors_path}")
+
+
 def main():
     books = discover_pages()
 
@@ -365,6 +454,8 @@ def main():
     print("\n---- DETAILS SUMMARY ----")
     print(f"detail_pages={len(raw_records)}")
     print(f"records_saved={output_path}")
+
+    save_clean_records(raw_records)
 
 if __name__ == "__main__":
     main()
