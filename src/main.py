@@ -2,7 +2,6 @@ import requests
 import time
 import json
 import hashlib
-import re
 
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -20,6 +19,12 @@ OUTPUT_DIR = Path(__file__).parent.parent/"output"
 
 #output directory
 DATA_DIR = Path(__file__).parent.parent/"data"
+
+RUN_STATS = {
+    "pages_fetched": 0,
+    "cache_hits": 0,
+    "failed_pages": 0
+}
 
 HEADERS = {
     "User-agent": "FlyRankInternshipA9/1.0 (+https://github.com/rayricabar5/FLYRANK-INTERNSHIP---The-polite-scraper)"
@@ -111,6 +116,8 @@ def fetch_page(page_url, cache_path, label):
     if cache_path.exists() and cache_path.stat().st_size>0:
         html = cache_path.read_text(encoding="utf-8")
 
+        RUN_STATS["cache_hits"] += 1
+
         fetched_at = datetime.fromtimestamp(
             cache_path.stat().st_mtime,
             tz = timezone.utc
@@ -122,51 +129,69 @@ def fetch_page(page_url, cache_path, label):
 
     print (f"FETCH {label}")
 
-    if last_request_time is not None:
-        elapsed_time = time.monotonic() - last_request_time
-        remaining = REQUEST_DELAY - elapsed_time
+    for attempt in range(2):
+        if last_request_time is not None:
+            elapsed_time = time.monotonic() - last_request_time
+            remaining = REQUEST_DELAY - elapsed_time
 
-        if remaining > 0:
-            time.sleep(remaining)
+            if remaining > 0:
+                time.sleep(remaining)
 
-    try:
-        response = requests.get(
-            page_url,
-            headers = HEADERS,
-            timeout = 10
-        )
-
-        last_request_time = time.monotonic()
-
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Fetch failed: HTTP {response.status_code}"
+        try:
+            response = requests.get(
+                page_url,
+                headers = HEADERS,
+                timeout = 10
             )
 
-        #READ HTML RESPONSE
-        html = response.text
+            last_request_time = time.monotonic()
 
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
+            if 500 <= response.status_code <= 599:
+                if attempt == 0:
+                    print(f"Server error {response.status_code}. Retrying...")
+                    time.sleep(2)
+                    continue
 
-        cache_path.write_text(html, encoding='utf-8')
+                raise RuntimeError(
+                    f"Fetch failed after retry: HTTP {response.status_code}"
+                )
 
-        fetched_at = datetime.fromtimestamp(
-            cache_path.stat().st_mtime,
-            tz=timezone.utc
-        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+            response.raise_for_status()
 
-        # size = len(html.encode('utf-8'))
+            #READ HTML RESPONSE
+            html = response.text
 
-        # print(f"Response size: {size} bytes")
-        # print(f"Saved to: {CACHE_DIR}")
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-        return html, fetched_at
+            cache_path.write_text(html, encoding='utf-8')
 
-    except requests.RequestException as error:
-        raise RuntimeError(f"Request error: {error}") from error
+            RUN_STATS["pages_fetched"] += 1
 
-    except RuntimeError as error:
-        print(error)
+            fetched_at = datetime.fromtimestamp(
+                cache_path.stat().st_mtime,
+                tz=timezone.utc
+            ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+            # size = len(html.encode('utf-8'))
+
+            # print(f"Response size: {size} bytes")
+            # print(f"Saved to: {CACHE_DIR}")
+
+            return html, fetched_at
+
+        except requests.Timeout as error:
+            if attempt == 0:
+                print("REQUEST TIMEOUT. Retrying once")
+                time.sleep(2)
+                continue
+
+            raise RuntimeError(f"Request timed out after retry: {error}") from error
+
+        except requests.RequestException as error:
+            raise RuntimeError(f"Request error: {error}") from error
+    
+    raise RuntimeError("Request failed after retry")
+
         
 #USED TO DISCOVER CATALOGUE PAGES
 def discover_catalogue():
@@ -420,18 +445,68 @@ def save_clean_records(raw_records):
     print(f"books_saved={books_path}")
     print(f"errors_saved={errors_path}")
 
+    return valid_records, invalid_records
+
+def save_run_report(start_time, start_clock, valid_records, invalid_records):
+    duration = time.monotonic() - start_clock
+
+    report = {
+        "start_time": start_time.isoformat(timespec = "seconds").replace("+00:00", "Z"),
+        "duration_seconds": round(duration, 2),
+        "pages_fetched": RUN_STATS["pages_fetched"],
+        "cache_hits": RUN_STATS["cache_hits"],
+        "valid_records": len(valid_records),
+        "invalid_records": len(invalid_records),
+        "failed_pages": RUN_STATS["failed_pages"]
+    }
+
+    report_path = OUTPUT_DIR / "run-report.json"
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    report_path.write_text(
+        json.dumps(report, indent = 4), encoding = "utf-8"
+    )
+
+    print("\n--- RUN REPORT ---")
+    print(json.dumps(report, indent=4))
 
 def main():
+    RUN_STATS["pages_fetched"] = 0
+    RUN_STATS["cache_hits"] = 0
+    RUN_STATS["failed_pages"] = 0
+    
+    start_time = datetime.now(timezone.utc)
+    start_clock = time.monotonic()
+    failed_pages = []
+
     books = discover_pages()
+    
+
+    books.append({
+        "product_url": "https://example.invalid/fake-book/index.html",
+        "source_page": START_URL
+    })
 
     raw_records = []
 
     for index, book in enumerate(books, start=1):
         print(f"\nProcessing book {index}/{len(books)}")
 
-        record = extract_book_details(book)
+        try:
+            record = extract_book_details(book)
+            raw_records.append(record)
 
-        raw_records.append(record)
+        except Exception as error:
+            RUN_STATS["failed_pages"] += 1
+
+            failed_pages.append({
+                "product_url": book["product_url"],
+                "reason": str(error)
+            })
+
+            print(f"Failed: {book['product_url']}")
+            print(f"Reason: {error}")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -455,7 +530,14 @@ def main():
     print(f"detail_pages={len(raw_records)}")
     print(f"records_saved={output_path}")
 
-    save_clean_records(raw_records)
+    valid_records, invalid_records = save_clean_records(raw_records)
+
+    save_run_report(
+        start_time,
+        start_clock,
+        valid_records,
+        invalid_records
+    )
 
 if __name__ == "__main__":
     main()
